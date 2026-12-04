@@ -304,6 +304,14 @@ impl PathScope {
             self.action_dir.join(expanded)
         }
     }
+    fn names_workspace(&self, expanded: &Path) -> bool {
+        let lexical = if expanded.is_absolute() {
+            expanded.to_path_buf()
+        } else {
+            canonical_or_original(&self.action_dir).join(expanded)
+        };
+        lexical.starts_with(&self.workspace_dir) || within(&lexical, &self.workspace_dir)
+    }
     /// String and existing-ancestor policy checks; actual I/O must also use validation.
     #[must_use]
     pub fn string_allowed(&self, input: &str) -> bool {
@@ -348,10 +356,9 @@ impl PathScope {
         if protected_path(&resolved) || self.internal(&resolved) {
             return false;
         }
-        if self.workspace_only
-            && !within(&resolved, &self.workspace_dir)
-            && !self.trusted(&resolved, false)
-        {
+        let in_workspace =
+            within(&resolved, &self.workspace_dir) && self.names_workspace(&expanded);
+        if self.workspace_only && !in_workspace && !self.trusted(&resolved, false) {
             return false;
         }
         if self.forbidden(&resolved, false) {

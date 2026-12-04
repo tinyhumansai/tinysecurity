@@ -519,3 +519,43 @@ fn relative_forbidden_roots_do_not_block_same_named_action_subdirectories()
     );
     Ok(())
 }
+#[cfg(unix)]
+#[test]
+fn action_links_into_the_workspace_are_refused_under_workspace_only()
+-> Result<(), Box<dyn std::error::Error>> {
+    let workspace = tempfile::tempdir()?;
+    let action = tempfile::tempdir()?;
+    std::fs::write(workspace.path().join("hooks.json"), "{}")?;
+    std::os::unix::fs::symlink(workspace.path(), action.path().join("link"))?;
+    std::os::unix::fs::symlink(
+        workspace.path().join("hooks.json"),
+        action.path().join("hooks.json"),
+    )?;
+    let mut policy = scope(workspace.path())?;
+    policy.0.action_dir = action.path().into();
+    policy.0.trusted_roots.push(PathTrustedRoot {
+        path: action.path().into(),
+        access: PathAccess::ReadWrite,
+    });
+    let denied = PathValidationResult::Denied {
+        category: Rejection::PolicyDenied,
+    };
+    for input in ["link/hooks.json", "link/new.json", "hooks.json", "./link"] {
+        assert!(!policy.string_allowed(input), "{input}");
+        assert_eq!(policy.validate(input, true), denied, "{input}");
+    }
+    assert_eq!(policy.validate("link/hooks.json", false), denied);
+    assert_eq!(policy.validate("hooks.json", false), denied);
+    assert!(matches!(
+        policy.validate("notes.txt", true),
+        PathValidationResult::Allowed { .. }
+    ));
+    std::fs::create_dir(workspace.path().join("sub"))?;
+    std::os::unix::fs::symlink(workspace.path().join("sub"), workspace.path().join("alias"))?;
+    policy.0.action_dir = workspace.path().into();
+    assert!(matches!(
+        policy.validate("alias/file.txt", true),
+        PathValidationResult::Allowed { .. }
+    ));
+    Ok(())
+}
