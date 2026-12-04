@@ -1,16 +1,40 @@
 use super::*;
-// Tests for the command classifier, executor list, env guard and hidden
-// execution check.
+// Tests for the command classifier, executor list and env guard.
 
-use classify::{classify_segment, has_hidden_execution};
+use classify::{FLOOR_CLASS, classify_lexed, classify_segment};
 use env_guard::has_dangerous_env_prefix;
 use executor::is_command_executor;
-use tinysecurity_bus::CommandClass;
+use lex::{Word, lex};
+use tinysecurity_bus::{CommandClass, ShellDialect};
+
+fn literal(text: &str) -> Word {
+    Word {
+        text: text.to_owned(),
+        ..Word::default()
+    }
+}
+
+fn expanded(text: &str) -> Word {
+    Word {
+        dynamic: true,
+        ..literal(text)
+    }
+}
 
 fn class(base: &str, args: &[&str]) -> CommandClass {
-    let args: Vec<String> = args.iter().map(|a| (*a).to_string()).collect();
-    let joined = format!("{base} {}", args.join(" "));
+    let args: Vec<Word> = args.iter().map(|a| literal(a)).collect();
+    let joined = format!(
+        "{base} {}",
+        args.iter()
+            .map(|a| a.text.as_str())
+            .collect::<Vec<_>>()
+            .join(" ")
+    );
     classify_segment(base, &args, &joined)
+}
+
+fn source(command: &str) -> CommandClass {
+    classify_lexed(&lex(command, ShellDialect::Posix))
 }
 
 #[test]
@@ -81,14 +105,7 @@ fn installs_are_their_own_bucket() {
 #[test]
 fn find_is_read_unless_it_executes_or_writes() {
     assert_eq!(class("find", &[".", "-name", "x"]), CommandClass::Read);
-    for flag in [
-        "-exec",
-        "-delete",
-        "-fprint",
-        "-fprintf",
-        "'-fprint'",
-        "\"-fls\"",
-    ] {
+    for flag in ["-exec", "-delete", "-fprint", "-fprintf", "-fls"] {
         assert_eq!(class("find", &[".", flag]), CommandClass::Write, "{flag}");
     }
 }
@@ -143,17 +160,137 @@ fn dangerous_env_prefixes() {
 }
 
 #[test]
-fn hidden_execution_structures() {
-    assert!(has_hidden_execution("echo $(rm -rf ~)"));
-    assert!(has_hidden_execution("echo `id`"));
-    assert!(has_hidden_execution("diff <(a) <(b)"));
-    assert!(has_hidden_execution("tee >(cat)"));
-    assert!(has_hidden_execution("sleep 9 &"));
-    assert!(!has_hidden_execution("ls 2>&1"));
-    assert!(!has_hidden_execution("echo a > out.txt"));
-    assert!(!has_hidden_execution("echo 'a & b'"));
-    assert!(!has_hidden_execution(
-        "cat <<'EOF'\nChicken & Spinach `x` $(y)\nEOF"
-    ));
-    assert!(has_hidden_execution("cat <<EOF\n$(y)\nEOF"));
+fn expanded_arguments_match_every_class_raising_predicate() {
+    for (base, args) in [
+        ("find", vec![literal("."), expanded("-ex$@ec")]),
+        ("find", vec![literal("."), expanded("-delet$@e")]),
+        ("find", vec![literal("."), expanded("-fprin$@t")]),
+        ("git", vec![literal("diff"), expanded("--ext-dif$@f")]),
+        ("git", vec![literal("reflog"), expanded("exp$@ire")]),
+        ("git", vec![literal("log"), expanded("--outp$@ut=f")]),
+        ("git", vec![literal("remote"), expanded("$x")]),
+        ("git", vec![expanded("$v"), literal("--output=f")]),
+        ("npm", vec![literal("audit"), expanded("f$@ix")]),
+        ("rg", vec![expanded("--pr$@e=x")]),
+        ("tree", vec![expanded("-$@o")]),
+        ("hostname", vec![expanded("--fil$@e=f")]),
+        ("printf", vec![literal("-v"), literal("x")]),
+        ("printf", vec![literal("-va[x]"), literal("%s")]),
+        ("printf", vec![expanded("$fmt")]),
+    ] {
+        assert!(
+            classify_segment(base, &args, base) >= CommandClass::Write,
+            "{base} {args:?}"
+        );
+    }
+    for (base, args) in [
+        ("apt", vec![expanded("$verb")]),
+        ("pacman", vec![expanded("-S$x")]),
+        ("pip", vec![expanded("$verb")]),
+    ] {
+        assert_eq!(
+            classify_segment(base, &args, base),
+            CommandClass::Install,
+            "{base}"
+        );
+    }
+}
+
+#[test]
+fn class_lowering_predicates_need_a_literal() {
+    assert_eq!(class("git", &["remote", "-v"]), CommandClass::Read);
+    assert_eq!(
+        classify_segment("git", &[expanded("$verb")], "git"),
+        CommandClass::Write
+    );
+    assert_eq!(
+        classify_segment("npm", &[expanded("l$@s")], "npm"),
+        CommandClass::Install
+    );
+    assert_eq!(
+        classify_segment("cargo", &[expanded("$verb")], "cargo"),
+        CommandClass::Install
+    );
+    assert_eq!(
+        classify_segment("cargo", &[literal("tree"), expanded("$x")], "cargo"),
+        CommandClass::Read
+    );
+    assert_eq!(class("printf", &["%s", "x"]), CommandClass::Read);
+    assert_eq!(class("printf", &[]), CommandClass::Read);
+}
+
+#[test]
+fn expanded_program_or_launcher_operand_takes_the_floor() {
+    for command in [
+        "$cmd x",
+        "\"$(which ls)\" x",
+        "env -u $@ cat touch F",
+        "env $x",
+        "exec -a $@ cat touch F",
+        "xargs -I $@ cat touch F",
+        "timeout $d cat",
+        "nohup $x",
+        "env -S \"$x\"",
+        "env -S$x",
+        "A=1 $cmd",
+    ] {
+        assert_eq!(source(command), FLOOR_CLASS, "{command}");
+    }
+    assert_eq!(source("env -u HOME ls"), CommandClass::Read);
+    assert_eq!(source("A=$x ls $y"), CommandClass::Read);
+    assert_eq!(source("env"), CommandClass::Write);
+    assert_eq!(source("env -S"), CommandClass::Write);
+    assert_eq!(source("env FOO=1 -i"), CommandClass::Write);
+    assert_eq!(
+        source("env --split-string='curl x' y"),
+        CommandClass::Network
+    );
+}
+
+#[test]
+fn unmodeled_text_redirects_and_tee_set_the_lexed_class() {
+    assert_eq!(source("echo 'open"), FLOOR_CLASS);
+    assert_eq!(source("f() { ls; }"), FLOOR_CLASS);
+    assert_eq!(source("ls > out"), CommandClass::Write);
+    assert_eq!(source("ls | /usr/bin/tee x"), CommandClass::Write);
+    assert_eq!(source("ls 2>&1"), CommandClass::Write);
+    assert_eq!(source("echo $(curl x)"), CommandClass::Network);
+    assert_eq!(source(""), CommandClass::Read);
+    assert_eq!(source("PATH=/x ls"), CommandClass::Write);
+}
+
+#[test]
+fn reserved_words_never_become_the_command() {
+    for (command, expected) in [
+        ("if true; then sudo id; fi", CommandClass::Destructive),
+        ("{ sudo id; }", CommandClass::Destructive),
+        ("! curl x", CommandClass::Network),
+        ("while :; do curl x; done", CommandClass::Network),
+        ("until false; do ls; done", CommandClass::Read),
+        (
+            "if ls; then ls; elif ls; then ls; else ls; fi",
+            CommandClass::Read,
+        ),
+        ("{ ls; }", CommandClass::Read),
+        ("'if' x", CommandClass::Write),
+        ("fi", CommandClass::Read),
+    ] {
+        assert_eq!(source(command), expected, "{command}");
+    }
+}
+
+#[test]
+fn tee_as_an_argument_stays_read() {
+    assert_eq!(source("echo tee"), CommandClass::Read);
+    assert!(classify::runs_tee(&lex(
+        "env A=1 /usr/bin/tee x",
+        ShellDialect::Posix
+    )));
+    assert!(!classify::runs_tee(&lex("echo tee", ShellDialect::Posix)));
+}
+
+#[test]
+fn deeply_nested_env_split_strings_take_the_floor() {
+    let command = format!("{}ls", "env -S ".repeat(5000));
+    assert_eq!(source(&command), FLOOR_CLASS);
 }

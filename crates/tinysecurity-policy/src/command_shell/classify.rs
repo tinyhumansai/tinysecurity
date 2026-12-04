@@ -1,11 +1,16 @@
 //! Base-command classification: the read/write/network/install/destructive
-//! bucket lists, verb-sensitive VCS / package-manager handling, and the
-//! structural "hidden execution" guard for the harness-gated command flow.
+//! bucket lists and verb-sensitive VCS / package-manager handling, applied
+//! to the segments of a [`Lexed`] command.
 
 use super::executor::is_command_executor;
-use super::scan::{contains_unquoted_background_ampersand, strip_quoted_heredoc_bodies};
+use super::lex::{Lexed, Word, lex};
+use super::scan::normalized_command_name;
 
-use tinysecurity_bus::CommandClass;
+use tinysecurity_bus::{CommandClass, ShellDialect};
+
+/// The class of a command whose program or arguments cannot be known before
+/// the shell runs it. It asks at every acting tier.
+pub(crate) const FLOOR_CLASS: CommandClass = CommandClass::Destructive;
 
 /// Provably read-only command bases (cross-platform union). A base **not** in
 /// this set — and not a recognized network/destructive/executor command, nor a
@@ -240,57 +245,11 @@ const DANGEROUS_ENV_NAMES: &[&str] = &[
     "VISUAL",
 ];
 
-fn shell_unquote(word: &str) -> String {
-    let (mut out, mut quote, mut escaped) = (String::with_capacity(word.len()), None, false);
-    for c in word.chars() {
-        if escaped {
-            out.push(c);
-            escaped = false;
-            continue;
-        }
-        match (quote, c) {
-            (None, '\'' | '"') => quote = Some(c),
-            (Some(open), _) if c == open => quote = None,
-            (Some('"') | None, '\\') => escaped = true,
-            _ => out.push(c),
-        }
-    }
-    out
-}
-
 fn is_assignment(word: &str) -> bool {
     word.split_once('=').is_some_and(|(name, _)| {
         name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
             && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
     })
-}
-
-fn shell_words(source: &str) -> Vec<&str> {
-    let (mut words, mut start, mut quote, mut escaped) = (Vec::new(), None, None, false);
-    for (index, c) in source.char_indices() {
-        if escaped {
-            escaped = false;
-            continue;
-        }
-        match (quote, c) {
-            (Some('\''), '\'') | (Some('"'), '"') => quote = None,
-            (Some('\''), _) => {}
-            (_, '\\') => escaped = true,
-            (None, '\'' | '"') => quote = Some(c),
-            (None, c) if c.is_whitespace() => {
-                if let Some(begin) = start.take() {
-                    words.push(&source[begin..index]);
-                }
-                continue;
-            }
-            (Some(_) | None, _) => {}
-        }
-        start.get_or_insert(index);
-    }
-    if let Some(begin) = start {
-        words.push(&source[begin..]);
-    }
-    words
 }
 
 fn launcher_value_options(name: &str) -> Option<&'static [&'static str]> {
@@ -307,81 +266,184 @@ fn launcher_value_options(name: &str) -> Option<&'static [&'static str]> {
     })
 }
 
-fn effective_command<'a, 'w>(words: &'a [&'w str]) -> (String, &'a [&'w str]) {
+const OPENING_RESERVED_WORDS: &[&str] = &[
+    "!", "{", "if", "then", "else", "elif", "do", "while", "until",
+];
+const CLOSING_RESERVED_WORDS: &[&str] = &["}", "fi", "done", "esac"];
+
+/// The words of a segment after the reserved words that open or close a
+/// compound command; empty when the segment is only such words.
+pub(crate) fn command_words(words: &[Word]) -> &[Word] {
+    let reserved = |word: &Word, list: &[&str]| {
+        !word.quoted && !word.dynamic && list.contains(&word.text.as_str())
+    };
+    let mut rest = words;
+    while let Some((first, tail)) = rest.split_first()
+        && reserved(first, OPENING_RESERVED_WORDS)
+    {
+        rest = tail;
+    }
+    if rest
+        .first()
+        .is_some_and(|word| reserved(word, CLOSING_RESERVED_WORDS))
+    {
+        return &[];
+    }
+    rest
+}
+
+/// The program a segment runs cannot be known until the shell expands a word.
+struct Unresolved;
+
+fn effective_command(words: &[Word]) -> Result<(String, &[Word]), Unresolved> {
     let (mut name, mut args, mut rest) = (String::new(), &words[..0], words);
     while let Some((first, tail)) = rest.split_first() {
-        if is_assignment(first) {
+        if is_assignment(&first.raw) {
             rest = tail;
             continue;
         }
-        name = super::scan::normalized_command_name(&shell_unquote(first));
+        if first.dynamic {
+            return Err(Unresolved);
+        }
+        name = normalized_command_name(&first.text);
         args = tail;
         let Some(options) = launcher_value_options(&name) else {
             break;
         };
         let mut operand = 0;
         while let Some(word) = tail.get(operand) {
-            if options.contains(word) {
+            if word.dynamic {
+                return Err(Unresolved);
+            }
+            if options.contains(&word.text.as_str()) {
+                if tail.get(operand + 1).is_some_and(|value| value.dynamic) {
+                    return Err(Unresolved);
+                }
                 operand += 2;
-            } else if word.starts_with('-') || is_assignment(word) {
+            } else if word.text.starts_with('-') || is_assignment(&word.raw) {
                 operand += 1;
             } else {
                 break;
             }
         }
         if name == "timeout" {
+            if tail.get(operand).is_some_and(|duration| duration.dynamic) {
+                return Err(Unresolved);
+            }
             operand += 1;
         }
         rest = tail.get(operand..).unwrap_or_default();
     }
-    (name, args)
+    Ok((name, args))
 }
 
-fn env_split_string(words: &[&str]) -> Option<String> {
-    let position = words
-        .iter()
-        .position(|word| !is_assignment(word))
-        .filter(|&i| super::scan::normalized_command_name(&shell_unquote(words[i])) == "env")?;
+fn env_split_string(words: &[Word]) -> Result<Option<String>, Unresolved> {
+    let Some(position) = words.iter().position(|word| !is_assignment(&word.raw)) else {
+        return Ok(None);
+    };
+    let launcher = &words[position];
+    if launcher.dynamic || normalized_command_name(&launcher.text) != "env" {
+        return Ok(None);
+    }
     let mut rest = words[position + 1..].iter();
     while let Some(word) = rest.next() {
-        let unquoted = shell_unquote(word);
-        let split = if unquoted == "-S" || unquoted == "--split-string" {
-            rest.next().map(|v| shell_unquote(v))
-        } else if let Some(value) = unquoted.strip_prefix("--split-string=") {
+        if word.dynamic {
+            return Err(Unresolved);
+        }
+        let text = word.text.as_str();
+        let split = if text == "-S" || text == "--split-string" {
+            match rest.next() {
+                Some(value) if value.dynamic => return Err(Unresolved),
+                value => value.map(|value| value.text.clone()),
+            }
+        } else if let Some(value) = text.strip_prefix("--split-string=") {
             Some(value.to_owned())
-        } else if let Some(value) = unquoted.strip_prefix("-S") {
+        } else if let Some(value) = text.strip_prefix("-S") {
             Some(value.to_owned())
-        } else if launcher_value_options("env").is_some_and(|options| options.contains(word)) {
+        } else if launcher_value_options("env").is_some_and(|options| options.contains(&text)) {
             rest.next();
             continue;
-        } else if unquoted.starts_with('-') || is_assignment(word) {
+        } else if text.starts_with('-') || is_assignment(&word.raw) {
             continue;
         } else {
-            return None;
+            return Ok(None);
         };
-        return split
-            .map(|command| format!("{command} {}", rest.copied().collect::<Vec<_>>().join(" ")));
+        let tail = rest.map(|word| word.raw.as_str()).collect::<Vec<_>>();
+        return Ok(split.map(|command| format!("{command} {}", tail.join(" "))));
     }
-    None
+    Ok(None)
 }
 
-/// Classify the command actually launched by one shell segment, including env
-/// assignments, env split-string and standard command launchers.
-pub(crate) fn classify_segment_source(source: &str) -> CommandClass {
-    let words = shell_words(source);
-    if let Some(command) = env_split_string(&words) {
-        return classify_segment_source(&command).max(CommandClass::Write);
+/// Classify every segment of a lexed command. Unmodeled text takes the floor
+/// class; an output redirect or `tee` lifts the result to at least `Write`.
+pub(crate) fn classify_lexed(lexed: &Lexed) -> CommandClass {
+    classify_nested(lexed, 0)
+}
+
+/// Whether some segment launches `tee`.
+pub(crate) fn runs_tee(lexed: &Lexed) -> bool {
+    lexed.segments.iter().any(|segment| {
+        effective_command(command_words(&segment.words)).is_ok_and(|(base, _)| base == "tee")
+    })
+}
+
+const MAX_SPLIT_DEPTH: usize = 16;
+
+fn classify_nested(lexed: &Lexed, depth: usize) -> CommandClass {
+    if lexed.unmodeled {
+        return FLOOR_CLASS;
     }
-    let (base, args) = effective_command(&words);
+    let mut class = lexed
+        .segments
+        .iter()
+        .map(|segment| classify_words(&segment.words, depth))
+        .max()
+        .unwrap_or(CommandClass::Read);
+    if lexed.writes() {
+        class = class.max(CommandClass::Write);
+    }
+    class
+}
+
+/// Classify the command actually launched by one segment, including env
+/// assignments, env split-string and standard command launchers.
+fn classify_words(words: &[Word], depth: usize) -> CommandClass {
+    let command = command_words(words);
+    if command.is_empty() && !words.is_empty() {
+        return CommandClass::Read;
+    }
+    let words = command;
+    match env_split_string(words) {
+        Ok(Some(command)) => {
+            if depth >= MAX_SPLIT_DEPTH {
+                return FLOOR_CLASS;
+            }
+            return classify_nested(&lex(&command, ShellDialect::Posix), depth + 1)
+                .max(CommandClass::Write);
+        }
+        Ok(None) => {}
+        Err(Unresolved) => return FLOOR_CLASS,
+    }
+    let Ok((base, args)) = effective_command(words) else {
+        return FLOOR_CLASS;
+    };
     let args = args
         .iter()
-        .map(|w| shell_unquote(w).to_ascii_lowercase())
+        .map(|word| Word {
+            text: word.text.to_ascii_lowercase(),
+            ..word.clone()
+        })
         .collect::<Vec<_>>();
-    let joined = source.replace(['\'', '"'], "").to_ascii_lowercase();
+    let joined = words
+        .iter()
+        .map(|word| word.text.as_str())
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase();
     let mut class = classify_segment(&base, &args, &joined);
     if words.iter().any(|word| {
-        is_assignment(word)
-            && word.split_once('=').is_some_and(|(name, _)| {
+        is_assignment(&word.raw)
+            && word.raw.split_once('=').is_some_and(|(name, _)| {
                 let upper = name.to_ascii_uppercase();
                 DANGEROUS_ENV_NAMES.contains(&upper.as_str()) || upper.starts_with("GIT_CONFIG")
             })
@@ -389,6 +451,15 @@ pub(crate) fn classify_segment_source(source: &str) -> CommandClass {
         class = class.max(CommandClass::Write);
     }
     class
+}
+
+/// True when any argument matches `predicate` or could expand into a match.
+fn raises(args: &[Word], predicate: impl Fn(&str) -> bool) -> bool {
+    args.iter().any(|arg| arg.dynamic || predicate(&arg.text))
+}
+
+fn literal_is(word: Option<&Word>, expected: &str) -> bool {
+    word.is_some_and(|word| !word.dynamic && word.text == expected)
 }
 
 /// npm/pnpm/yarn read-only subcommands. `install`/`run`/`test`/`exec` (which
@@ -411,8 +482,8 @@ const CARGO_READ_VERBS: &[&str] = &["tree", "metadata", "search", "info", "versi
 /// only when it carries none of pacman's read-only query modifiers — search
 /// (`s`), info (`i`), list (`l`), groups (`g`) or print (`p`). So `-S pkg`,
 /// `-Sy`, `-Syu` are installs while `-Ss`/`-Si`/`-Sl`/`-Sg`/`-Sp` are reads.
-fn is_pacman_install(args: &[String]) -> bool {
-    args.iter().any(|a| {
+fn is_pacman_install(args: &[Word]) -> bool {
+    raises(args, |a| {
         a.strip_prefix("-s")
             .is_some_and(|modifiers| !modifiers.contains(['s', 'i', 'l', 'g', 'p']))
     })
@@ -423,10 +494,11 @@ fn is_pacman_install(args: &[String]) -> bool {
 /// Full) — the same gate the dedicated `install_tool` enforces, applied to the
 /// shell escape hatch. Project-local installs (`npm install` without `-g`,
 /// `cargo add`) are ordinary `Write`s and are deliberately NOT matched here.
-/// `args` are already lowercased by the caller.
-fn is_install_command(base: &str, args: &[String]) -> bool {
-    let has = |needle: &str| args.iter().any(|a| a == needle);
-    let first_is = |verb: &str| args.first().map(String::as_str) == Some(verb);
+/// `args` are already lowercased by the caller; an expanded word counts as
+/// any needle.
+fn is_install_command(base: &str, args: &[Word]) -> bool {
+    let has = |needle: &str| raises(args, |a| a == needle);
+    let first_is = |verb: &str| args.first().is_some_and(|a| a.dynamic || a.text == verb);
     match base {
         // System package managers.
         "pacman" => is_pacman_install(args),
@@ -446,9 +518,11 @@ fn is_install_command(base: &str, args: &[String]) -> bool {
 /// Classify a single already-split shell segment. `base` is the normalized
 /// (lowercased, `.exe`-stripped, basename-only) program name; `args` are the
 /// lowercased remaining words; `joined` is the lowercased segment used for
-/// pattern matching. Fail-closed: an unrecognized base resolves to `Write`.
+/// pattern matching. A predicate that raises the class treats an expanded
+/// argument as a match; one that lowers it needs a literal. Fail-closed: an
+/// unrecognized base resolves to `Write`.
 #[must_use]
-pub(crate) fn classify_segment(base: &str, args: &[String], joined: &str) -> CommandClass {
+pub(crate) fn classify_segment(base: &str, args: &[Word], joined: &str) -> CommandClass {
     // Catastrophic patterns first — they win regardless of the base command.
     if joined.contains("rm -rf /") || joined.contains("rm -fr /") || joined.contains(":(){:|:&};:")
     {
@@ -472,18 +546,11 @@ pub(crate) fn classify_segment(base: &str, args: &[String], joined: &str) -> Com
     }
     // `find` is read-only unless it executes commands, deletes, or writes
     // files. -fprintf / -fprint / -fprint0 / -fls write their output to a
-    // named file rather than stdout — an arbitrary-path write that side-steps
-    // the gated file-write tools (and their workspace confinement), so they
-    // must be classified Write (approval-gated) alongside -delete.
-    //
-    // `args` is built with `split_whitespace()`, which keeps shell quotes that
-    // the shell itself strips before `find` runs — `find . '-fprint' out`
-    // arrives as the literal `'-fprint'`. Trim surrounding single/double quotes
-    // before matching so a quoted predicate cannot slip the write past the gate.
+    // named file rather than stdout, so they are Write alongside -delete.
     if base == "find" {
-        if args.iter().any(|a| {
+        if raises(args, |a| {
             matches!(
-                a.trim_matches(|c| c == '\'' || c == '"'),
+                a,
                 "-exec"
                     | "-execdir"
                     | "-ok"
@@ -500,34 +567,37 @@ pub(crate) fn classify_segment(base: &str, args: &[String], joined: &str) -> Com
         return CommandClass::Read;
     }
     if base == "git" {
-        let sub = args.get(1).map(String::as_str);
-        if matches!(args.first().map(String::as_str), Some("remote"))
-            && sub.is_some_and(|s| !matches!(s, "-v" | "--verbose" | "show" | "get-url"))
-            || matches!(args.first().map(String::as_str), Some("reflog"))
-                && matches!(sub, Some("expire" | "delete"))
+        let sub = args.get(1);
+        if literal_is(args.first(), "remote")
+            && sub.is_some_and(|s| {
+                s.dynamic || !matches!(s.text.as_str(), "-v" | "--verbose" | "show" | "get-url")
+            })
+            || literal_is(args.first(), "reflog")
+                && sub.is_some_and(|s| s.dynamic || matches!(s.text.as_str(), "expire" | "delete"))
+            || raises(args, |a| {
+                a == "--config-env" || a.starts_with("--config-env=") || a == "--ext-diff"
+            })
             || args
-                .iter()
-                .any(|a| a == "--config-env" || a.starts_with("--config-env=") || a == "--ext-diff")
-            || matches!(args.first().map(String::as_str), Some("diff" | "log"))
-                && args
-                    .iter()
-                    .any(|a| a == "--output" || a.starts_with("--output="))
+                .first()
+                .is_some_and(|a| a.dynamic || matches!(a.text.as_str(), "diff" | "log"))
+                && raises(args, |a| a == "--output" || a.starts_with("--output="))
         {
             return CommandClass::Write;
         }
     }
     if matches!(base, "npm" | "pnpm" | "yarn")
-        && args.first().is_some_and(|a| a == "audit")
-        && args.iter().any(|a| a == "fix")
+        && literal_is(args.first(), "audit")
+        && raises(args, |a| a == "fix")
     {
         return CommandClass::Write;
     }
-    if base == "rg" && args.iter().any(|a| a == "--pre" || a.starts_with("--pre="))
-        || base == "tree" && args.iter().any(|a| a == "-o")
-        || base == "hostname"
+    if base == "rg" && raises(args, |a| a == "--pre" || a.starts_with("--pre="))
+        || base == "tree" && raises(args, |a| a == "-o")
+        || base == "hostname" && raises(args, |a| !a.starts_with('-') || a.starts_with("--file"))
+        || base == "printf"
             && args
-                .iter()
-                .any(|a| !a.starts_with('-') || a.starts_with("--file"))
+                .first()
+                .is_some_and(|a| a.dynamic || a.text.starts_with("-v"))
     {
         return CommandClass::Write;
     }
@@ -548,60 +618,13 @@ pub(crate) fn classify_segment(base: &str, args: &[String], joined: &str) -> Com
     CommandClass::Write
 }
 
-/// `Read` when the first subcommand word is in `read_verbs`, else fail-closed
-/// `Write`. Mirrors the `args.first()` verb check used by `command_risk_level`.
-fn verb_class(args: &[String], read_verbs: &[&str]) -> CommandClass {
-    match args.first().map(String::as_str) {
-        Some(verb) if read_verbs.contains(&verb) => CommandClass::Read,
+/// `Read` when the first subcommand word is literally in `read_verbs`, else
+/// fail-closed `Write`.
+fn verb_class(args: &[Word], read_verbs: &[&str]) -> CommandClass {
+    match args.first() {
+        Some(verb) if !verb.dynamic && read_verbs.contains(&verb.text.as_str()) => {
+            CommandClass::Read
+        }
         _ => CommandClass::Write,
     }
-}
-
-/// Structural-safety guard for the harness-gated command flow (Option 2). Even
-/// after a human approves a command, a hidden subshell / command substitution /
-/// output redirect / `tee` / background `&` could smuggle a *different* command
-/// past the approval summary, so these are refused outside Full (which is
-/// trusted to use redirects and pipes). Mirrors the structural checks in
-/// `SecurityPolicy::is_command_allowed`.
-/// `$()` and `${…}` are refused; simple `$NAME` expansion remains allowed.
-/// Bash `&>` is treated as an output redirect (classified `Write`), not as a
-/// background operator, and can run after the class gate is approved.
-/// Detect shell structure that can **hide execution** from `classify_command`,
-/// which only inspects the base command of each `;`/`&&`/`|` segment. Command
-/// and process substitution and backticks run an *inner* command classification
-/// can't see (`echo $(rm -rf ~)` classifies as `echo` = Read and would run
-/// unprompted), and a trailing `&` detaches a process past the gate — so these
-/// stay hard-blocked outside Full.
-///
-/// Deliberately NOT flagged here: plain redirects (`>`, `2>&1`, `2>/dev/null`),
-/// `&>` output redirection, and `tee`. `classify_command` already lifts a redirect /
-/// `tee` to `Write`, so the gate prompts and — once the human approves — the
-/// command MUST actually run. Re-blocking an approved `… 2>&1` here was the bug
-/// that made Supervised mode unusable: every command the agent wrote carried a
-/// `2>&1`, got approved, then silently failed this in-tool guard and never ran.
-#[must_use]
-pub(crate) fn has_hidden_execution(command: &str) -> bool {
-    // A quoted heredoc body (`<< 'EOF' … EOF`) is data, not shell: the shell
-    // performs no expansion inside it, so an `&`, a backtick or a `$(` there
-    // cannot run anything. Scanning it as live text refused ordinary documents
-    // — the life-scenario `meal-plan` write was blocked because four recipe
-    // titles read "Chicken & Spinach". An *unquoted* delimiter is left in place
-    // by the helper, because expansion IS live in that body.
-    let command = &strip_quoted_heredoc_bodies(command);
-    has_hidden_execution_lexical(command)
-}
-
-/// Inspect already normalized source; the caller owns dialect-specific data removal.
-pub(crate) fn has_hidden_execution_lexical(command: &str) -> bool {
-    // The backtick check is deliberately NOT quote-aware: any backtick in the
-    // command string is blocked, even inside a double-quoted literal. Over-
-    // blocking is the safe direction here. (By contrast the `&` case below is
-    // quote-aware via `contains_unquoted_background_ampersand`, because that one
-    // must still allow benign fd-dup redirects like `2>&1`.)
-    command.contains('`')
-        || command.contains("$(")
-        || command.contains("${")
-        || command.contains("<(")
-        || command.contains(">(")
-        || contains_unquoted_background_ampersand(command)
 }

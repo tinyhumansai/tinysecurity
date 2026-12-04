@@ -63,13 +63,13 @@ const DANGEROUS_ENV_PREFIXES: &[&str] = &[
 /// shape.
 ///
 /// An allowlist check that uses
-/// [`super::scan::skip_env_assignments`] to look past the env prefix before matching the
-/// command name. That leaves a class of attacks where the bare command (e.g.
+/// leading-assignment skipping to look past the env prefix before matching the
+/// command name. That leaves a class of commands where the bare command (e.g.
 /// `git log`) is allowlisted but the env prefix mutates how it executes (e.g.
 /// `GIT_PAGER=<cmd> git log` — `git` spawns `<cmd>` as its pager). Because
 /// the prefix is stripped before allowlisting and the shell evaluates the
-/// prefix at execution time, the bypass lands without ever touching a
-/// blocked command name.
+/// prefix at execution time, the other program runs without ever naming a
+/// blocked command.
 ///
 /// Treating any dangerous prefix as a denial keeps the allowlist
 /// semantically meaningful without having to enumerate every shape of every

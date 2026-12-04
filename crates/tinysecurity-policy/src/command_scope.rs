@@ -1,14 +1,10 @@
 //! Immutable command classification and both host execution-policy flows.
 use crate::command_shell::{
-    classify::{classify_segment_source, has_hidden_execution, has_hidden_execution_lexical},
+    classify::{classify_lexed, command_words, runs_tee},
     env_guard::has_dangerous_env_prefix,
     executor::is_command_executor,
-    scan::{
-        command_basename, command_words, contains_unquoted_char,
-        contains_unquoted_single_ampersand, encoded_command_words, has_leading_env_assignment,
-        native_command, normalized_command_name, skip_env_assignments, split_unquoted_segments,
-        strip_quoted_heredoc_bodies,
-    },
+    lex::{Lexed, Word, lex},
+    scan::{command_basename, has_leading_env_assignment, native_command, normalized_command_name},
 };
 use crate::{protected_path, resolve_ancestor};
 use std::path::{Path, PathBuf};
@@ -42,55 +38,21 @@ impl CommandScope {
     /// # Errors
     /// Rejects oversized command input.
     pub fn classify(&self, request: &CommandRequest) -> Result<CommandDecision> {
-        if request.command.len() > 1_048_576 {
-            return Err(Error::InvalidArguments);
-        }
-        let native = native_command(&request.command, self.policy.shell_dialect);
-        let command = self.shell_source(&native);
-        let mut class = CommandClass::Read;
-        for segment in split_unquoted_segments(&command) {
-            class = class.max(classify_segment_source(&segment));
-        }
-        if contains_unquoted_char(&command, '>')
-            || command
-                .split_whitespace()
-                .any(|w| w == "tee" || w.ends_with("/tee"))
-        {
-            class = class.max(CommandClass::Write);
-        }
-        if let Some(declared) = request.declared_class {
-            class = class.max(declared);
-        }
-        let risk = self.risk(&command);
-        let mut result = CommandDecision {
-            class,
-            risk,
-            gate: self.gate(class),
-            denial: None,
-        };
-        if !self.literals_allowed(&command) {
-            result.gate = CommandGate::Block;
-            result.denial = Some(CommandDenial::Protected);
-        }
-        Ok(result)
+        let lexed = self.lex_request(request)?;
+        Ok(self.decide(request, &lexed))
     }
     pub(crate) fn evaluate(&self, request: &CommandRequest) -> Result<CommandDecision> {
-        let mut result = self.classify(request)?;
+        let lexed = self.lex_request(request)?;
+        let mut result = self.decide(request, &lexed);
         if result.denial.is_some() || !self.policy.enabled {
             return Ok(result);
         }
-        let native = native_command(&request.command, self.policy.shell_dialect);
-        let command = self.shell_source(&native);
-        let hidden = (if self.policy.shell_dialect == tinysecurity_bus::ShellDialect::Posix {
-            has_hidden_execution(&command)
-        } else {
-            has_hidden_execution_lexical(&command)
-        }) || self.has_native_execution(&command);
+        let hidden = lexed.hidden || self.has_native_execution(&lexed);
         let denial = if self.policy.execution_mode == CommandExecutionMode::Allowlisted {
             // Legacy admission is deliberately independent of the harness class
             // gate. Only the configured risk restrictions raise its allow result.
             result.gate = CommandGate::Allow;
-            if !self.is_command_allowed(&request.command) {
+            if !self.allowlisted(&lexed) {
                 Some(if self.policy.autonomy == CommandAutonomy::ReadOnly {
                     CommandDenial::ReadOnly
                 } else {
@@ -121,6 +83,33 @@ impl CommandScope {
         }
         Ok(result)
     }
+    fn lex_request(&self, request: &CommandRequest) -> Result<Lexed> {
+        if request.command.len() > 1_048_576 {
+            return Err(Error::InvalidArguments);
+        }
+        Ok(self.lex(&request.command))
+    }
+    fn lex(&self, command: &str) -> Lexed {
+        let dialect = self.policy.shell_dialect;
+        lex(&native_command(command, dialect), dialect)
+    }
+    fn decide(&self, request: &CommandRequest, lexed: &Lexed) -> CommandDecision {
+        let mut class = classify_lexed(lexed);
+        if let Some(declared) = request.declared_class {
+            class = class.max(declared);
+        }
+        let mut result = CommandDecision {
+            class,
+            risk: Self::risk(lexed),
+            gate: self.gate(class),
+            denial: None,
+        };
+        if !self.literals_allowed(lexed) {
+            result.gate = CommandGate::Block;
+            result.denial = Some(CommandDenial::Protected);
+        }
+        result
+    }
     fn gate(&self, class: CommandClass) -> CommandGate {
         if !self.policy.enabled || class == CommandClass::Read {
             return CommandGate::Allow;
@@ -137,44 +126,30 @@ impl CommandScope {
             }
         }
     }
-    fn has_native_execution(&self, command: &str) -> bool {
+    fn has_native_execution(&self, lexed: &Lexed) -> bool {
         use tinysecurity_bus::ShellDialect;
         match self.policy.shell_dialect {
             ShellDialect::Posix => false,
-            ShellDialect::PowerShell => {
-                contains_unquoted_char(command, '(') || contains_unquoted_char(command, '{')
-            }
-            ShellDialect::Cmd => contains_unquoted_char(command, '('),
+            ShellDialect::PowerShell => lexed.groups.paren || lexed.groups.brace,
+            ShellDialect::Cmd => lexed.groups.paren,
         }
     }
-    fn shell_source<'a>(&self, command: &'a str) -> std::borrow::Cow<'a, str> {
-        if self.policy.shell_dialect == tinysecurity_bus::ShellDialect::Posix {
-            strip_quoted_heredoc_bodies(command)
-        } else {
-            std::borrow::Cow::Borrowed(command)
-        }
-    }
-    fn words(&self, command: &str) -> Option<Vec<String>> {
-        if self.policy.shell_dialect == tinysecurity_bus::ShellDialect::Posix {
-            command_words(command)
-        } else {
-            encoded_command_words(command)
-        }
-    }
-    fn literals_allowed(&self, command: &str) -> bool {
+    fn literals_allowed(&self, lexed: &Lexed) -> bool {
         // Raw source literals protect interpreter strings. Decoded shell words
         // protect quoted/escaped argument paths, including native paths with spaces.
-        let raw_allowed = command
+        let raw_allowed = lexed
+            .shell_text
             .split(|c: char| {
                 c.is_whitespace()
                     || matches!(c, '\'' | '"' | '(' | ')' | '[' | ']' | ',' | ';' | '=')
             })
             .all(|word| self.literal_allowed(word));
         raw_allowed
-            && split_unquoted_segments(command).iter().all(|segment| {
-                self.words(segment)
-                    .is_none_or(|words| words.iter().all(|word| self.literal_allowed(word)))
-            })
+            && lexed
+                .segments
+                .iter()
+                .flat_map(|segment| segment.words.iter().chain(&segment.targets))
+                .all(|word| self.literal_allowed(&word.text))
     }
     fn literal_allowed(&self, word: &str) -> bool {
         let word = word.trim_matches(|c| matches!(c, ':' | '<' | '>' | '&' | '|'));
@@ -211,24 +186,23 @@ impl CommandScope {
         !protected_path(&candidate)
             && !resolve_ancestor(&candidate).is_ok_and(|p| protected_path(&p))
     }
-    fn risk(&self, command: &str) -> CommandRisk {
-        let mut saw_medium = false;
+    fn risk(lexed: &Lexed) -> CommandRisk {
+        let mut saw_medium = lexed.unmodeled;
 
-        for segment in split_unquoted_segments(command) {
-            let Some(words) = self.words(&segment) else {
-                saw_medium = true;
-                continue;
-            };
-            let Some(base_raw) = words.first() else {
-                continue;
-            };
-            let base = normalized_command_name(base_raw);
-            let args: Vec<String> = words
+        for segment in &lexed.segments {
+            let mut words = command_words(&segment.words)
                 .iter()
-                .skip(1)
-                .map(|word| word.to_ascii_lowercase())
-                .collect();
-            let joined_segment = words.join(" ").to_ascii_lowercase();
+                .chain(&segment.targets)
+                .skip_while(|word| has_leading_env_assignment(&word.raw));
+            let Some(base_raw) = words.next() else {
+                continue;
+            };
+            let base = normalized_command_name(&base_raw.text);
+            let args: Vec<String> = words.map(|word| word.text.to_ascii_lowercase()).collect();
+            let joined_segment = std::iter::once(base_raw.text.to_ascii_lowercase())
+                .chain(args.iter().cloned())
+                .collect::<Vec<_>>()
+                .join(" ");
 
             if matches!(
                 base.as_str(),
@@ -310,62 +284,46 @@ impl CommandScope {
     /// Legacy supervised allowlist query; never authorizes execution or consumes a budget.
     #[must_use]
     pub fn is_command_allowed(&self, command: &str) -> bool {
+        self.allowlisted(&self.lex(command))
+    }
+
+    fn allowlisted(&self, lexed: &Lexed) -> bool {
         if !self.policy.enabled {
             return true;
         }
-        if self.policy.autonomy == CommandAutonomy::ReadOnly {
-            return false;
+        match self.policy.autonomy {
+            CommandAutonomy::ReadOnly => return false,
+            CommandAutonomy::Full => return true,
+            CommandAutonomy::Supervised => {}
         }
-        let native = native_command(command, self.policy.shell_dialect);
-        let command = &self.shell_source(&native);
-
-        if self.policy.autonomy == CommandAutonomy::Full {
-            return true;
-        }
-
-        if self.has_native_execution(command) {
-            return false;
-        }
-        if command.contains('`')
-            || command.contains("$(")
-            || command.contains("${")
-            || command.contains("<(")
-            || command.contains(">(")
+        if self.has_native_execution(lexed)
+            || lexed.hidden
+            || lexed.unmodeled
+            || lexed.writes()
+            || runs_tee(lexed)
         {
             return false;
         }
-
-        if contains_unquoted_char(command, '>') {
-            return false;
-        }
-
-        if command
-            .split_whitespace()
-            .any(|w| w == "tee" || w.ends_with("/tee"))
-        {
-            return false;
-        }
-
-        if contains_unquoted_single_ampersand(command) {
-            return false;
-        }
-
-        let segments = split_unquoted_segments(command);
-        for segment in &segments {
-            if has_leading_env_assignment(segment) || has_dangerous_env_prefix(segment) {
+        for segment in &lexed.segments {
+            let source = segment
+                .words
+                .iter()
+                .map(|word| word.raw.as_str())
+                .collect::<Vec<_>>()
+                .join(" ");
+            if has_leading_env_assignment(&source) || has_dangerous_env_prefix(&source) {
                 return false;
             }
-
-            let Some(words) = self.words(segment) else {
-                return false;
+            let Some(first) = segment.words.first() else {
+                continue;
             };
-            let base_raw = words.first().map_or("", String::as_str);
-            let base_cmd = command_basename(base_raw);
-
+            if first.dynamic {
+                return false;
+            }
+            let base_cmd = command_basename(&first.text);
             if base_cmd.is_empty() {
                 continue;
             }
-
             if !self
                 .policy
                 .allowed_commands
@@ -374,35 +332,37 @@ impl CommandScope {
             {
                 return false;
             }
-
-            let args: Vec<String> = words
+            let args: Vec<Word> = segment.words[1..]
                 .iter()
-                .skip(1)
-                .map(|word| word.to_ascii_lowercase())
+                .map(|word| Word {
+                    text: word.text.to_ascii_lowercase(),
+                    ..word.clone()
+                })
                 .collect();
             if !Self::is_args_safe(base_cmd, &args) {
                 return false;
             }
         }
-
-        segments.iter().any(|s| {
-            let s = skip_env_assignments(s.trim());
-            s.split_whitespace().next().is_some_and(|w| !w.is_empty())
-        })
+        lexed
+            .segments
+            .iter()
+            .any(|segment| !segment.words.is_empty())
     }
 
-    fn is_args_safe(base: &str, args: &[String]) -> bool {
+    fn is_args_safe(base: &str, args: &[Word]) -> bool {
         let base = base.to_ascii_lowercase();
         if is_command_executor(base.as_str()) {
             return false;
         }
 
         match base.as_str() {
-            "find" => !args
-                .iter()
-                .any(|arg| arg == "-exec" || arg == "-ok" || arg == "-execdir" || arg == "-okdir"),
-            "git" => !args.iter().any(|arg| {
-                arg == "config"
+            "find" => !args.iter().any(|arg| {
+                arg.dynamic || matches!(arg.text.as_str(), "-exec" | "-ok" | "-execdir" | "-okdir")
+            }),
+            "git" => !args.iter().any(|word| {
+                let arg = word.text.as_str();
+                word.dynamic
+                    || arg == "config"
                     || arg.starts_with("config.")
                     || arg == "alias"
                     || arg.starts_with("alias.")

@@ -1149,3 +1149,99 @@ fn bash_preserves_nonblank_whitespace_in_heredoc_delimiters()
     }
     Ok(())
 }
+
+fn gate_at(
+    autonomy: CommandAutonomy,
+    command: &str,
+) -> std::result::Result<CommandGate, Box<dyn std::error::Error>> {
+    Ok(decision(policy(true, autonomy)?, command)?.gate)
+}
+
+const SECOND_PROGRAM_FORMS: &[&str] = &[
+    "echo \\>& touch F",
+    "printf -v 'a[$''(touch F)]' x",
+    "printf -v'a[$(touch F)]' %s x",
+    "echo $[ \"a[\\$\"\"(touch F)]\" ]",
+    "printf -v d '\\x24'; printf -v \"a[$d(touch F)]\" x",
+    "echo $[1<<\"2\"]\ntouch F",
+    "cat <<EOF\necho '\nEOF\ntouch F",
+    "echo hi # it's\ntouch F",
+    "echo $'a'; cat <<'EOF'\nit's\nEOF\ntouch F",
+    "find . -ex$@ec touch F {} +",
+    "git diff --ext-dif$@f",
+    "npm audit f$@ix",
+    "rg --pr$@e=x pattern",
+    "tree -$@o F",
+    "hostname --fil$@e=f",
+    "env -u $@ cat touch F",
+];
+
+#[test]
+fn shell_forms_that_run_a_second_program_are_not_allowed_below_full()
+-> std::result::Result<(), Box<dyn std::error::Error>> {
+    let mut allowed = Vec::new();
+    for autonomy in [CommandAutonomy::ReadOnly, CommandAutonomy::Supervised] {
+        for command in SECOND_PROGRAM_FORMS {
+            if gate_at(autonomy, command)? == CommandGate::Allow {
+                allowed.push(format!("{autonomy:?}: {command:?}"));
+            }
+        }
+    }
+    assert!(allowed.is_empty(), "{allowed:#?}");
+    Ok(())
+}
+
+#[test]
+fn commands_after_a_background_operator_or_heredoc_prompt_at_full()
+-> std::result::Result<(), Box<dyn std::error::Error>> {
+    let mut unprompted = Vec::new();
+    for command in [
+        "echo hi & curl x",
+        "cat <<EOF\necho '\nEOF\ncurl x",
+        "cat <<EOF\necho '\nEOF\nsudo id",
+        "echo hi # it's\nsudo id",
+        "if true; then sudo id; fi",
+        "{ sudo id; }",
+        "! sudo id",
+        "while :; do curl x; done",
+        "{fd}>/tmp/x sudo id",
+    ] {
+        let gate = gate_at(CommandAutonomy::Full, command)?;
+        if gate != CommandGate::Prompt {
+            unprompted.push(format!("{command:?}: {gate:?}"));
+        }
+    }
+    assert!(unprompted.is_empty(), "{unprompted:#?}");
+    Ok(())
+}
+
+#[test]
+fn ordinary_reads_with_globs_and_variables_stay_read()
+-> std::result::Result<(), Box<dyn std::error::Error>> {
+    let p = default_policy()?;
+    for command in [
+        "ls -la",
+        "ls *.md",
+        "cat src/*.rs",
+        "echo $HOME",
+        "echo \"$PATH\"",
+        "grep -rn x src/",
+        "find . -name '*.rs'",
+        "git status",
+        "git log --oneline",
+        "git show HEAD@{1}",
+        "printf '%s\\n' \"$x\"",
+    ] {
+        assert_eq!(
+            p.classify_command(command)?,
+            CommandClass::Read,
+            "{command}"
+        );
+        assert_eq!(
+            gate_at(CommandAutonomy::Supervised, command)?,
+            CommandGate::Allow,
+            "{command}"
+        );
+    }
+    Ok(())
+}
