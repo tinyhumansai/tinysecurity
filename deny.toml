@@ -7,6 +7,14 @@ all-features = true
 [advisories]
 # Fail on any crate with a security advisory or an unmaintained warning.
 # Add an entry here only with a comment explaining the exposure and the plan.
+ignore = [
+    # curve25519-dalek 4.1.3 via x25519-dalek. Only the AVX-512 backend is
+    # affected, which 4.x selects only on nightly; this workspace builds on
+    # stable. x25519-dalek uses x-only Montgomery multiplication, which the
+    # advisory lists as unaffected. Remove once x25519-dalek ships on a fixed
+    # curve25519-dalek.
+    { id = "RUSTSEC-2026-0620", reason = "AVX-512 backend only (nightly); x25519 x-only multiplication unaffected" },
+]
 
 [licenses]
 # Licenses accepted for this crate and its dependencies. Keep GPL-3.0-only for
