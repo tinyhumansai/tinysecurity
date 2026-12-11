@@ -18,11 +18,21 @@ this leaves timestamp-like digit runs intact. IBANs need mod-97 validation. Thes
 local patterns reduce accidental disclosure and do not detect every identifier
 or establish that arbitrary text is safe for publication.
 
+CredentialsOnly removes token formats, JWTs, private keys, cookie headers and
+labelled credential values from free-form tool output. JSON string escapes such
+as `\n`, `\t` and `\uXXXX` count as the whitespace they encode, so a value after
+one is found and a match ends at one.
+
 Structured arguments use approval count/type markers for the host's sensitive
 content keys (58 entries in the current OpenHuman approval table), including
 presigned URL fields; embedded string values still pass through secret-pattern
-redaction. Structured log arguments redact credential keys without hiding ordinary
-content. Credential keys compare after lowercasing and dropping `-` and `_`
+redaction. An approval string value keeps its redactions only when they removed
+whole words and left spacing, operators and other punctuation in place; otherwise
+the whole value becomes a count marker. A URL there keeps its `?` or `#`, with the
+removed query or fragment shown as `[REDACTED]` words. Quotes count as
+punctuation, so a redaction that would unbalance a quote hides the whole value.
+Structured log arguments redact credential keys without hiding ordinary content.
+Credential keys compare after lowercasing and dropping `-` and `_`
 (`X-Api-Key`, `api_key` and `apiKey` are one key) and by exact name only, so
 `cancellation_token` stays ordinary content. Both scan unknown fields, keys and embedded JSON. Key collisions retain
 all values under numbered sanitized keys. BrowserResult protects only the

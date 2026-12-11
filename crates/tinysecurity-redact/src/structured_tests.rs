@@ -178,3 +178,124 @@ fn collision_keys_embedded_json_depth_and_browser_fixed_points() -> Result<()> {
     );
     Ok(())
 }
+
+fn approval_command(registry: &Redactor, command: &str) -> Result<String> {
+    let output = registry.redact(&tinysecurity_bus::RedactRequest {
+        text: serde_json::json!({ "command": command }).to_string(),
+        mode: RedactMode::StructuredArguments,
+    })?;
+    let value: Value = serde_json::from_str(&output.text).map_err(|_| Error::InvalidArguments)?;
+    value["command"]
+        .as_str()
+        .map(str::to_owned)
+        .ok_or(Error::InvalidArguments)
+}
+const MARKED_URLS: [(&str, &str); 2] = [
+    (
+        "echo https://example.org/?x;{cp,/dev/null,report.md}",
+        "echo https://example.org?[REDACTED];{[REDACTED],[REDACTED],[REDACTED]}",
+    ),
+    (
+        "curl \"https://api.example.test/search?q=x&per_page=5\"",
+        "curl \"https://api.example.test/search?[REDACTED]&[REDACTED]\"",
+    ),
+];
+fn hidden_whole() -> [String; 5] {
+    let pem = ["-----BEGIN ", "PRIVATE KEY-----"].concat();
+    [
+        format!("echo '{pem}' ; cp /dev/null report.md"),
+        "find . -name cookie: -o -name report.md -delete".into(),
+        "echo \"password='\" ; cp /dev/null report.md ; echo \"'\"".into(),
+        "ls /Users/a;{rm,-rf,b}".into(),
+        "echo https://x;{rm,-rf,y}@example.org/".into(),
+    ]
+}
+const UNBALANCED_QUOTES: [&str; 4] = [
+    "echo \"token=abc123def\" ; rm -rf x",
+    "echo 'password=hunter22' ; id",
+    "x token=abc\"def\"; rm y",
+    "curl -H \"Authorization: Bearer abcdef0123456789\" https://example.test",
+];
+#[test]
+fn approval_string_that_would_lose_structure_is_replaced_whole() -> Result<()> {
+    let registry = Redactor::new(&RedactorConfig::default())?;
+    for command in hidden_whole() {
+        let expected = format!("<redacted: string ({} chars)>", command.chars().count());
+        assert_eq!(
+            approval_command(&registry, &command)?,
+            expected,
+            "{command}"
+        );
+    }
+    Ok(())
+}
+#[test]
+fn approval_redaction_that_unbalances_a_quote_is_replaced_whole() -> Result<()> {
+    let registry = Redactor::new(&RedactorConfig::default())?;
+    for command in UNBALANCED_QUOTES {
+        let expected = format!("<redacted: string ({} chars)>", command.chars().count());
+        assert_eq!(approval_command(&registry, command)?, expected, "{command}");
+    }
+    Ok(())
+}
+#[test]
+fn approval_url_keeps_a_marked_query() -> Result<()> {
+    let registry = Redactor::new(&RedactorConfig::default())?;
+    for (command, expected) in MARKED_URLS {
+        assert_eq!(approval_command(&registry, command)?, expected, "{command}");
+    }
+    Ok(())
+}
+#[test]
+fn approval_redaction_that_keeps_structure_is_unchanged() -> Result<()> {
+    let registry = Redactor::new(&RedactorConfig::default())?;
+    for (command, expected) in [
+        (
+            "echo tidying up ; cp /dev/null report.md",
+            "echo tidying up ; cp /dev/null report.md",
+        ),
+        ("mail bob@example.com", "mail [REDACTED]"),
+        (
+            "echo \"mail bob@example.com\" ; ls",
+            "echo \"mail [REDACTED]\" ; ls",
+        ),
+        ("cat /Users/alice/notes.txt", "cat <HOME>/notes.txt"),
+    ] {
+        assert_eq!(approval_command(&registry, command)?, expected, "{command}");
+    }
+    Ok(())
+}
+#[test]
+fn approval_argument_redaction_is_idempotent() -> Result<()> {
+    let registry = Redactor::new(&RedactorConfig::default())?;
+    let commands = hidden_whole()
+        .into_iter()
+        .chain(UNBALANCED_QUOTES.map(str::to_owned))
+        .chain(MARKED_URLS.map(|(command, _)| command.to_owned()));
+    for command in commands {
+        let once = approval_command(&registry, &command)?;
+        assert_eq!(approval_command(&registry, &once)?, once, "{command}");
+    }
+    Ok(())
+}
+#[test]
+fn approval_redaction_that_drops_an_operator_or_splits_a_word_is_replaced_whole() -> Result<()> {
+    let with = |s: &str| {
+        Redactor::new(&RedactorConfig {
+            secrets: vec![tinysecurity_bus::Secret(s.into())],
+        })
+    };
+    for (literal, command) in [("10+2", "echo $((10+2))"), ("abc123", "echo xabc123y")] {
+        let expected = format!("<redacted: string ({} chars)>", command.chars().count());
+        assert_eq!(
+            approval_command(&with(literal)?, command)?,
+            expected,
+            "{command}"
+        );
+    }
+    assert_eq!(
+        approval_command(&with("abc123")?, "echo abc123")?,
+        "echo [REDACTED]"
+    );
+    Ok(())
+}

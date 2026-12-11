@@ -2,6 +2,7 @@
 use crate::{MARKER, output_bounded};
 use base64::Engine as _;
 use regex::Regex;
+use std::borrow::Cow;
 use tinysecurity_bus::{Error, RedactorConfig, Result};
 pub(crate) struct Patterns {
     literal: Option<Regex>,
@@ -126,6 +127,14 @@ impl Patterns {
         )
     }
     pub(crate) fn text(&self, text: &str) -> Result<String> {
+        self.redact_text(text, false)
+    }
+    /// Text redaction for approval arguments: a URL keeps its query or fragment
+    /// delimiter and shows the removed part as masked words.
+    pub(crate) fn argument(&self, text: &str) -> Result<String> {
+        self.redact_text(text, true)
+    }
+    fn redact_text(&self, text: &str, mark_query: bool) -> Result<String> {
         // A private key block goes first: an assignment such as `Authorization: Bearer
         // -----BEGIN ...` would otherwise consume only the first word of the PEM.
         let mut out = self.literal(text);
@@ -157,8 +166,12 @@ impl Patterns {
                         let normalized = u.to_string().trim_end_matches('/').to_owned();
                         // URL normalization removes userinfo and folds authority case.
                         // Check retained parts before emitting a parseable endpoint.
+                        let query = caps[0].find(['?', '#']).filter(|_| mark_query);
                         Some(if self.retained_endpoint_is_sensitive(&normalized) {
                             MARKER.into()
+                        } else if let Some(at) = query {
+                            let (delimiter, rest) = caps[0][at..].split_at(1);
+                            format!("{normalized}{delimiter}{}", mask(rest))
                         } else {
                             normalized
                         })
@@ -208,32 +221,43 @@ impl Patterns {
     pub(crate) fn credentials(&self, text: &str) -> Result<String> {
         let mut out = self.literal(text);
         out = self.pem.replace_all(&out, MARKER).into_owned();
-        for (regex, _) in self.rules.iter().take(2) {
-            out = regex.replace_all(&out, MARKER).into_owned();
+        if out.contains('\\') {
+            out = self.credential_shapes(&out, decoded_view, joined_view);
         }
-        let source = out.clone();
-        out = self
-            .gated_assignment
-            .replace_all(&source, |caps: &regex::Captures<'_>| {
-                let start = caps.get(0).map_or(0, |m| m.start());
-                let whole = caps.get(0).map_or(0, |m| m.end());
-                if secret_like(&caps[1], &caps[2], &source[..start], &source[whole..]) {
-                    format!("{}{MARKER}", &caps[1])
-                } else {
-                    caps[0].to_string()
-                }
-            })
-            .into_owned();
-        out = self
-            .cookie
-            .replace_all(&out, |caps: &regex::Captures<'_>| {
-                format!("{}{MARKER}", &caps[1])
-            })
-            .into_owned();
+        out = self.credential_shapes(&out, |text| Cow::Borrowed(text), |text| Cow::Borrowed(text));
         output_bounded(&out)?;
         let out = self.literal(&out);
         output_bounded(&out)?;
         Ok(out)
+    }
+    fn credential_shapes(
+        &self,
+        text: &str,
+        view: fn(&str) -> Cow<'_, str>,
+        value_view: fn(&str) -> Cow<'_, str>,
+    ) -> String {
+        let mut out = text.to_owned();
+        for (regex, _) in self.rules.iter().take(2) {
+            out = replace_in_view(&out, &view(&out), regex, |_, _| Some(0));
+        }
+        out = replace_in_view(
+            &out,
+            &value_view(&out),
+            &self.gated_assignment,
+            |caps, view| {
+                let whole = caps.get(0)?;
+                secret_like(
+                    &caps[1],
+                    &caps[2],
+                    &view[..whole.start()],
+                    &view[whole.end()..],
+                )
+                .then(|| caps[1].len())
+            },
+        );
+        replace_in_view(&out, &value_view(&out), &self.cookie, |caps, _| {
+            Some(caps[1].len())
+        })
     }
     pub(crate) fn retained_endpoint_is_sensitive(&self, text: &str) -> bool {
         self.literal.as_ref().is_some_and(|r| r.is_match(text))
@@ -244,6 +268,98 @@ impl Patterns {
                 .iter()
                 .any(|(rule, validator)| rule.find_iter(text).any(|m| validator.valid(m.as_str())))
     }
+}
+/// Characters an approval redaction must leave in place: everything except
+/// word characters and the punctuation that occurs inside a redacted word.
+pub(crate) fn structural(c: char) -> bool {
+    !(c.is_alphanumeric() || "_-./:=@%+?#[]".contains(c))
+}
+fn mask(span: &str) -> String {
+    let mut out = String::with_capacity(span.len());
+    let mut in_word = false;
+    for c in span.chars() {
+        if structural(c) {
+            out.push(c);
+        } else if !in_word {
+            out.push_str(MARKER);
+        }
+        in_word = !structural(c);
+    }
+    out
+}
+/// A same-length view of `text` in which JSON string escapes read as the
+/// whitespace they encode, so word boundaries fall where the decoded text has them.
+fn decoded_view(text: &str) -> Cow<'_, str> {
+    escape_view(text, false)
+}
+/// Like `decoded_view`, but a unicode escape reads as the kind of character it
+/// decodes to, so a labelled value stays whole across a letter or digit while
+/// punctuation still ends a word.
+fn joined_view(text: &str) -> Cow<'_, str> {
+    escape_view(text, true)
+}
+fn escape_view(text: &str, joined: bool) -> Cow<'_, str> {
+    let mut view = text.as_bytes().to_vec();
+    let mut i = 0;
+    while i + 1 < view.len() {
+        if view[i] != b'\\' {
+            i += 1;
+            continue;
+        }
+        let escape = match view[i + 1] {
+            b'n' => Some((2, b'\n')),
+            b'r' => Some((2, b'\r')),
+            b't' | b'b' | b'f' => Some((2, b' ')),
+            b'u' => view
+                .get(i + 2..i + 6)
+                .filter(|hex| hex.iter().all(u8::is_ascii_hexdigit))
+                .map(|hex| {
+                    let code = std::str::from_utf8(hex)
+                        .ok()
+                        .and_then(|h| u32::from_str_radix(h, 16).ok())
+                        .and_then(char::from_u32);
+                    (6, unicode_fill(code, joined))
+                }),
+            _ => None,
+        };
+        let len = escape.map_or(2, |(len, fill)| {
+            view[i..i + len].fill(fill);
+            len
+        });
+        i += len;
+    }
+    String::from_utf8(view).map_or(Cow::Borrowed(text), Cow::Owned)
+}
+fn unicode_fill(code: Option<char>, joined: bool) -> u8 {
+    match code {
+        _ if !joined => b' ',
+        None => b'a',
+        Some(c) if c.is_whitespace() || c.is_control() => b' ',
+        Some(c) if c.is_alphanumeric() || c == '_' => b'a',
+        Some(c) if c.is_ascii() => c as u8,
+        Some(_) => b'.',
+    }
+}
+/// Replace each match found in `view` at the same offsets of `text`, keeping the
+/// first `keep` bytes of the match; `None` leaves the match unchanged.
+fn replace_in_view(
+    text: &str,
+    view: &str,
+    regex: &Regex,
+    keep: impl Fn(&regex::Captures<'_>, &str) -> Option<usize>,
+) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut last = 0;
+    for caps in regex.captures_iter(view) {
+        let (Some(whole), Some(kept)) = (caps.get(0), keep(&caps, view)) else {
+            continue;
+        };
+        out.push_str(&text[last..whole.start() + kept]);
+        out.push_str(MARKER);
+        last = whole.end();
+    }
+    out.push_str(&text[last..]);
+    out
 }
 fn encoded_forms(secret: &str) -> Vec<String> {
     use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};

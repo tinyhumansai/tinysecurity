@@ -164,6 +164,19 @@ fn looks_json(text: &str) -> bool {
     let head = text.trim_start();
     text != MARKER && !head.starts_with(MARKER) && head.starts_with(['{', '[', '"'])
 }
+fn structure(text: &str) -> String {
+    text.replace("<HOME>", "")
+        .chars()
+        .filter(|c| crate::patterns::structural(*c) || *c == '+')
+        .collect()
+}
+fn replacements_are_whole_words(text: &str) -> bool {
+    let word = |c: char| c.is_alphanumeric() || c == '_';
+    text.match_indices(MARKER).all(|(at, found)| {
+        !text[..at].chars().next_back().is_some_and(word)
+            && !text[at + found.len()..].chars().next().is_some_and(word)
+    })
+}
 fn uuid(text: &str) -> bool {
     text.len() == 36
         && text.bytes().enumerate().all(|(i, b)| {
@@ -279,6 +292,8 @@ impl Redactor {
                 .or_else(|error| {
                     if looks_json(text) {
                         Err(error)
+                    } else if *mode == RedactMode::StructuredArguments {
+                        self.argument(text)
                     } else {
                         self.0.patterns.text(text).map(Value::String)
                     }
@@ -293,6 +308,22 @@ impl Redactor {
                 }
             }
         }
+    }
+    /// Redacts an approval argument only where whole words can be removed and the
+    /// rest of the value stays in place; otherwise the value is hidden whole.
+    fn argument(&self, text: &str) -> Result<Value> {
+        let value = Value::String(text.into());
+        if marker(text) {
+            return Ok(value);
+        }
+        let redacted = self.0.patterns.argument(text)?;
+        Ok(
+            if structure(&redacted) == structure(text) && replacements_are_whole_words(&redacted) {
+                Value::String(redacted)
+            } else {
+                count_marker(&value)
+            },
+        )
     }
     pub(crate) fn scan_value(
         &self,

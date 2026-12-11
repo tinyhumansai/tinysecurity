@@ -245,3 +245,79 @@ fn credentials_only_applies_the_exact_registry_and_is_idempotent() -> Result<()>
     );
     Ok(())
 }
+#[test]
+fn credentials_only_sees_through_json_escapes() -> Result<()> {
+    let registry = Redactor::new(&RedactorConfig::default())?;
+    let github = ["gh", "p_abcdefghijklmnop1234"].concat();
+    let aws = ["AK", "IA", "IOSFODNN7EXAMPLE"].concat();
+    let body = format!(
+        "Hi,\n{github}\n{aws}\nAuthorization: Bearer abcdef0123456789\npassword: hunter2hunter2\nthanks"
+    );
+    let document = serde_json::json!({
+        "content": [],
+        "structuredContent": {"body": body, "from": "alice@example.com"},
+    })
+    .to_string();
+    let out = credentials(&registry, &document)?;
+    for leaked in [
+        github.as_str(),
+        aws.as_str(),
+        "abcdef0123456789",
+        "hunter2hunter2",
+    ] {
+        assert!(!out.contains(leaked), "{out}");
+    }
+    let parsed: serde_json::Value =
+        serde_json::from_str(&out).map_err(|_| tinysecurity_bus::Error::InvalidArguments)?;
+    assert_eq!(parsed["structuredContent"]["from"], "alice@example.com");
+    for escaped in [
+        format!(r#"{{"a":"x\t{github}"}}"#),
+        format!(r#"{{"a":"x\r\n{github}"}}"#),
+        format!(r#"{{"a":"caf\u00e9{github}"}}"#),
+        format!(r#"monitor 27" {{"b": "hi\n{github}"}}"#),
+    ] {
+        let out = credentials(&registry, &escaped)?;
+        assert!(!out.contains(&github), "{escaped} -> {out}");
+        let json = out.find('{').map_or("", |start| &out[start..]);
+        assert!(
+            serde_json::from_str::<serde_json::Value>(json).is_ok(),
+            "{escaped} -> {out}"
+        );
+    }
+    Ok(())
+}
+#[test]
+fn credentials_only_keeps_escaped_backslash_and_backslash_labels() -> Result<()> {
+    let registry = Redactor::new(&RedactorConfig::default())?;
+    let github = ["gh", "p_abcdefghijklmnop1234"].concat();
+    let escaped_backslash = format!(r"a\\n{github}");
+    assert_eq!(
+        credentials(&registry, &escaped_backslash)?,
+        escaped_backslash
+    );
+    for (text, leaked) in [
+        (r"dir\token=abc123def456", "abc123def456"),
+        (r"C:\repo\refresh_token=abc123def", "abc123def"),
+    ] {
+        let out = credentials(&registry, text)?;
+        assert!(
+            out.contains("[REDACTED]") && !out.contains(leaked),
+            "{text} -> {out}"
+        );
+    }
+    Ok(())
+}
+#[test]
+fn credentials_only_keeps_a_labelled_value_whole_across_unicode_escapes() -> Result<()> {
+    let registry = Redactor::new(&RedactorConfig::default())?;
+    let out = credentials(&registry, "password: abc123\\u0041def456\nend")?;
+    assert_eq!(out, "password: [REDACTED]\nend");
+    Ok(())
+}
+#[test]
+fn credentials_only_sees_a_label_after_an_escaped_punctuation_mark() -> Result<()> {
+    let registry = Redactor::new(&RedactorConfig::default())?;
+    let out = credentials(&registry, r#"{"body":"note\u002cpassword: hunter2\nend"}"#)?;
+    assert!(!out.contains("hunter2"), "{out}");
+    Ok(())
+}
