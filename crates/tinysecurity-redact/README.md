@@ -21,7 +21,10 @@ or establish that arbitrary text is safe for publication.
 CredentialsOnly removes token formats, JWTs, private keys, cookie headers and
 labelled credential values from free-form tool output. JSON string escapes such
 as `\n`, `\t` and `\uXXXX` count as the whitespace they encode, so a value after
-one is found and a match ends at one.
+one is found and a match ends at one. A labelled value is read with its escapes
+decoded, so an escaped quote or separator counts as that character; the
+replacement covers whole escapes and leaves the closing quote of the JSON
+string it sits in.
 
 Structured arguments use approval count/type markers for the host's sensitive
 content keys (58 entries in the current OpenHuman approval table), including

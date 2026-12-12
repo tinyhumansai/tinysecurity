@@ -222,9 +222,9 @@ impl Patterns {
         let mut out = self.literal(text);
         out = self.pem.replace_all(&out, MARKER).into_owned();
         if out.contains('\\') {
-            out = self.credential_shapes(&out, decoded_view, joined_view);
+            out = self.credential_shapes(&out, decoded_view, decoded_values);
         }
-        out = self.credential_shapes(&out, |text| Cow::Borrowed(text), |text| Cow::Borrowed(text));
+        out = self.credential_shapes(&out, |text| Cow::Borrowed(text), unchanged);
         output_bounded(&out)?;
         let out = self.literal(&out);
         output_bounded(&out)?;
@@ -234,11 +234,11 @@ impl Patterns {
         &self,
         text: &str,
         view: fn(&str) -> Cow<'_, str>,
-        value_view: fn(&str) -> Cow<'_, str>,
+        value_view: fn(&str) -> Decoded<'_>,
     ) -> String {
         let mut out = text.to_owned();
         for (regex, _) in self.rules.iter().take(2) {
-            out = replace_in_view(&out, &view(&out), regex, |_, _| Some(0));
+            out = replace_in_view(&out, &Decoded::same(view(&out)), regex, |_, _| Some(0));
         }
         out = replace_in_view(
             &out,
@@ -290,15 +290,9 @@ fn mask(span: &str) -> String {
 /// A same-length view of `text` in which JSON string escapes read as the
 /// whitespace they encode, so word boundaries fall where the decoded text has them.
 fn decoded_view(text: &str) -> Cow<'_, str> {
-    escape_view(text, false)
+    escape_view(text)
 }
-/// Like `decoded_view`, but a unicode escape reads as the kind of character it
-/// decodes to, so a labelled value stays whole across a letter or digit while
-/// punctuation still ends a word.
-fn joined_view(text: &str) -> Cow<'_, str> {
-    escape_view(text, true)
-}
-fn escape_view(text: &str, joined: bool) -> Cow<'_, str> {
+fn escape_view(text: &str) -> Cow<'_, str> {
     let mut view = text.as_bytes().to_vec();
     let mut i = 0;
     while i + 1 < view.len() {
@@ -313,13 +307,7 @@ fn escape_view(text: &str, joined: bool) -> Cow<'_, str> {
             b'u' => view
                 .get(i + 2..i + 6)
                 .filter(|hex| hex.iter().all(u8::is_ascii_hexdigit))
-                .map(|hex| {
-                    let code = std::str::from_utf8(hex)
-                        .ok()
-                        .and_then(|h| u32::from_str_radix(h, 16).ok())
-                        .and_then(char::from_u32);
-                    (6, unicode_fill(code, joined))
-                }),
+                .map(|_| (6, b' ')),
             _ => None,
         };
         let len = escape.map_or(2, |(len, fill)| {
@@ -330,33 +318,96 @@ fn escape_view(text: &str, joined: bool) -> Cow<'_, str> {
     }
     String::from_utf8(view).map_or(Cow::Borrowed(text), Cow::Owned)
 }
-fn unicode_fill(code: Option<char>, joined: bool) -> u8 {
-    match code {
-        _ if !joined => b' ',
-        None => b'a',
-        Some(c) if c.is_whitespace() || c.is_control() => b' ',
-        Some(c) if c.is_alphanumeric() || c == '_' => b'a',
-        Some(c) if c.is_ascii() => c as u8,
-        Some(_) => b'.',
+/// A view of `text` for matching, with the offset in `text` where each of its
+/// bytes comes from; `None` means the view has the same offsets as `text`.
+struct Decoded<'a> {
+    view: Cow<'a, str>,
+    origin: Option<Vec<usize>>,
+}
+impl<'a> Decoded<'a> {
+    fn same(view: Cow<'a, str>) -> Self {
+        Self { view, origin: None }
+    }
+    /// The offset in the source text of offset `at` in the view.
+    fn source(&self, at: usize) -> usize {
+        self.origin.as_ref().map_or(at, |origin| origin[at])
     }
 }
-/// Replace each match found in `view` at the same offsets of `text`, keeping the
-/// first `keep` bytes of the match; `None` leaves the match unchanged.
+fn unchanged(text: &str) -> Decoded<'_> {
+    Decoded::same(Cow::Borrowed(text))
+}
+/// `text` with its JSON string escapes decoded, so a labelled value reads as the
+/// characters it holds, while a match still maps back to whole escapes.
+fn decoded_values(text: &str) -> Decoded<'_> {
+    let mut view = String::with_capacity(text.len());
+    let mut origin = Vec::with_capacity(text.len() + 1);
+    let mut at = 0;
+    while let Some(c) = text[at..].chars().next() {
+        let (len, decoded) = escape(&text[at..]).unwrap_or((c.len_utf8(), c));
+        let start = view.len();
+        view.push(decoded);
+        origin.extend(std::iter::repeat_n(at, view.len() - start));
+        at += len;
+    }
+    origin.push(text.len());
+    Decoded {
+        view: Cow::Owned(view),
+        origin: Some(origin),
+    }
+}
+/// The length and the character of a JSON string escape at the start of `text`.
+fn escape(text: &str) -> Option<(usize, char)> {
+    let rest = text.strip_prefix('\\')?;
+    let decoded = match rest.bytes().next()? {
+        b'n' => '\n',
+        b'r' => '\r',
+        b't' | b'b' | b'f' => ' ',
+        b'"' => '"',
+        b'\\' => '\\',
+        b'/' => '/',
+        b'u' => {
+            let hex = rest
+                .get(1..5)
+                .filter(|hex| hex.bytes().all(|b| b.is_ascii_hexdigit()))?;
+            let decoded = match u32::from_str_radix(hex, 16).ok().and_then(char::from_u32) {
+                Some(c) if c.is_control() => ' ',
+                Some(c) => c,
+                None => 'a',
+            };
+            return Some((6, decoded));
+        }
+        _ => return None,
+    };
+    Some((2, decoded))
+}
+/// Replace each match found in `view` at the same place of `text`, keeping the
+/// first `keep` bytes of the match; `None` leaves the match unchanged. In a
+/// decoded view a value that does not open with a quote written as itself in
+/// `text` stops before the next such quote, so a value inside a JSON string
+/// leaves the string's closing quote in place.
 fn replace_in_view(
     text: &str,
-    view: &str,
+    view: &Decoded<'_>,
     regex: &Regex,
     keep: impl Fn(&regex::Captures<'_>, &str) -> Option<usize>,
 ) -> String {
     let mut out = String::with_capacity(text.len());
     let mut last = 0;
-    for caps in regex.captures_iter(view) {
-        let (Some(whole), Some(kept)) = (caps.get(0), keep(&caps, view)) else {
+    for caps in regex.captures_iter(&view.view) {
+        let (Some(whole), Some(kept)) = (caps.get(0), keep(&caps, &view.view)) else {
             continue;
         };
-        out.push_str(&text[last..whole.start() + kept]);
+        let value = whole.start() + kept;
+        let written = |at: usize| text.as_bytes()[view.source(at)];
+        let end = match view.origin {
+            Some(_) if !matches!(written(value), b'"' | b'\'') => (value..whole.end())
+                .find(|&at| written(at) == b'"')
+                .unwrap_or(whole.end()),
+            _ => whole.end(),
+        };
+        out.push_str(&text[last..view.source(value)]);
         out.push_str(MARKER);
-        last = whole.end();
+        last = view.source(end);
     }
     out.push_str(&text[last..]);
     out
