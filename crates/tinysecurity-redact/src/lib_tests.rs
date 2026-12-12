@@ -321,3 +321,45 @@ fn credentials_only_sees_a_label_after_an_escaped_punctuation_mark() -> Result<(
     assert!(!out.contains("hunter2"), "{out}");
     Ok(())
 }
+#[test]
+fn credentials_only_masks_values_with_escaped_quotes_and_separators() -> Result<()> {
+    let registry = Redactor::new(&RedactorConfig::default())?;
+    for (text, expected) in [
+        (r"cookie=\u0022sid=abc123secret\u0022", "cookie=[REDACTED]"),
+        (
+            r#"{"h":"cookie: \u0022sid=abc123secret\u0022"}"#,
+            r#"{"h":"cookie: [REDACTED]"}"#,
+        ),
+        (r"token=\u0022abc123def456ghi\u0022", "token=[REDACTED]"),
+        (
+            r#"{"a":"password\u003dhunter2hunter2"}"#,
+            r#"{"a":"password\u003d[REDACTED]"}"#,
+        ),
+        (
+            r#"{"a":"password\u003ahunter2hunter2"}"#,
+            r#"{"a":"password\u003a[REDACTED]"}"#,
+        ),
+        (
+            r#"{"a":"cookie\u003dsid=abc123secret"}"#,
+            r#"{"a":"cookie\u003d[REDACTED]"}"#,
+        ),
+        (
+            r#"{"a":"token: \"abc123def456ghi\""}"#,
+            r#"{"a":"token: [REDACTED]"}"#,
+        ),
+        (
+            r#"{"a":"token=\u0022abc123def456ghi"}"#,
+            r#"{"a":"token=[REDACTED]"}"#,
+        ),
+    ] {
+        let out = credentials(&registry, text)?;
+        assert_eq!(out, expected, "{text}");
+        if out.starts_with('{') {
+            assert!(
+                serde_json::from_str::<serde_json::Value>(&out).is_ok(),
+                "{text} -> {out}"
+            );
+        }
+    }
+    Ok(())
+}

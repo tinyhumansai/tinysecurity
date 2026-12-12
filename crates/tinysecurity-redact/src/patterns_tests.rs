@@ -89,3 +89,17 @@ fn registry_rejects_literals_that_embed_generated_markers() {
         );
     }
 }
+#[test]
+fn decoded_values_reads_each_escape_and_maps_back_to_it() {
+    let text = r#"\n\r\t\"\\\/\u00e9\u0001\ud800\x\u12"#;
+    let decoded = decoded_values(text);
+    assert_eq!(decoded.view, "\n\r \"\\/\u{e9} a\\x\\u12");
+    assert_eq!(
+        decoded.origin,
+        Some(vec![
+            0, 2, 4, 6, 8, 10, 12, 12, 18, 24, 30, 31, 32, 33, 34, 35, 36
+        ])
+    );
+    assert_eq!(decoded.source(7), 12);
+    assert_eq!(unchanged(text).source(7), 7);
+}
